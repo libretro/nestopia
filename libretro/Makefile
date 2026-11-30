@@ -464,6 +464,22 @@ else ifeq ($(platform), libnx)
     CFLAGS += -std=gnu11
     STATIC_LINKING = 1
 
+# Nintendo Switch 2 (libounce)
+else ifeq ($(platform), libounce)
+	include $(DEVKITPRO)/libounce/switch2_rules
+	TARGET := $(TARGET_NAME)_libretro_$(platform).elf
+	TARGET_NRO := $(TARGET:.elf=.nro)
+
+	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
+	CFLAGS += -DHAVE_LIBNX
+	CFLAGS += -ftree-vectorize
+
+	CXXFLAGS += $(CFLAGS)
+
+	fpic = -fPIC
+	LDFLAGS += -shared
+	LDFLAGS += -Wl,-soname,$(TARGET_NRO)
+
 # Classic Platforms ####################
 # Platform affix = classic_<ISA>_<µARCH>
 # Help at https://modmyclassic.com/comp
@@ -789,6 +805,11 @@ else
 all: $(TARGET)
 
 $(TARGET): $(OBJECTS)
+
+ifeq ($(platform), libounce)
+all: $(TARGET_NRO)
+endif
+
 ifeq ($(STATIC_LINKING), 1)
 	$(AR) rcs $@ $(OBJECTS)
 else
@@ -806,7 +827,7 @@ clean-objs:
 
 clean:
 	rm -f $(OBJECTS)
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(TARGET_NRO)
 
 install:
 	install -D -m 755 $(TARGET) $(DESTDIR)$(libdir)/$(LIBRETRO_DIR)/$(TARGET)

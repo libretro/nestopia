@@ -805,15 +805,14 @@ else
 all: $(TARGET)
 
 $(TARGET): $(OBJECTS)
-
-ifeq ($(platform), libounce)
-all: $(TARGET_NRO)
-endif
-
 ifeq ($(STATIC_LINKING), 1)
 	$(AR) rcs $@ $(OBJECTS)
 else
 	$(LD) $(LINKOUT)$@ $(SHARED) $(OBJECTS) $(LDFLAGS) $(LIBS)
+endif
+
+ifeq ($(platform), libounce)
+all: $(TARGET_NRO)
 endif
 
 %.o: %.cpp

@@ -179,6 +179,7 @@ namespace Nes
 		{
 			if (emulator.renderer.IsReady())
 			{
+				emulator.renderer.bgColor = emulator.ppu.output.bgColor;
 				emulator.renderer.Blit( output, emulator.ppu.GetScreen(), emulator.ppu.GetBurstPhase() );
 				return RESULT_OK;
 			}

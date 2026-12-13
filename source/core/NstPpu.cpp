@@ -274,6 +274,7 @@ namespace Nes
 			std::memset( oam.buffer, Oam::GARBAGE, sizeof(oam.buffer) );
 
 			output.target = NULL;
+			output.bgColor = palette.ram[0] & uint(Palette::COLOR);
 
 			hActiveHook.Unset();
 			hBlankHook.Unset();

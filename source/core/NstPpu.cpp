@@ -1670,18 +1670,21 @@ namespace Nes
 		}
 
 		/* Rendering was switched off part way through a line and has just come
-		 * back: one row of OAM takes a copy of row 0, chosen by where secondary
-		 * OAM was being addressed at the moment it went off. Row 0 copying over
-		 * itself is why this can never disturb a plain sprite zero hit.
+		 * back: one row of OAM, chosen by where secondary OAM was being
+		 * addressed at the moment it went off, takes a copy of the row the
+		 * OAM address points into. That is row 0 unless $2003 was written in
+		 * the meantime, and a row copying over itself changes nothing, which
+		 * is why this can never disturb a plain sprite zero hit.
 		*/
 		NST_FORCE_INLINE void Ppu::CorruptOam()
 		{
-			const uint row = oam.corrupt * 8;
+			const uint dst = oam.corrupt * 8;
+			const uint src = regs.oam & 0xF8;
 
 			oam.corrupt = Oam::NO_CORRUPTION;
 
-			if (row)
-				std::memcpy( oam.ram + row, oam.ram, 8 );
+			if (dst != src)
+				std::memcpy( oam.ram + dst, oam.ram + src, 8 );
 		}
 
 		NST_FORCE_INLINE void Ppu::EvaluateSpritesEven()

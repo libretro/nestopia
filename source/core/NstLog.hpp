@@ -51,12 +51,12 @@ namespace Nes
 			struct Hex
 			{
 				const dword value;
-				cstring const format;
+				const uint digits;
 
 				Hex(uint n,dword v)
 				:
 				value  (v),
-				format (n == 8 ? "%02X" : n == 16 ? "%04X" : "%08X")
+				digits (n == 8 ? 2 : n == 16 ? 4 : 8)
 				{}
 			};
 

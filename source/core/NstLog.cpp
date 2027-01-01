@@ -22,7 +22,6 @@
 //
 ////////////////////////////////////////////////////////////////////////////////////////
 
-#include <cstdio>
 #include <new>
 #include <string>
 #include "NstAssert.hpp"
@@ -68,18 +67,10 @@ namespace Nes
 
 		Log& Log::operator << (long value)
 		{
-			if (enabled && object)
-			{
-				char buffer[24];
+			if (value < 0)
+				*this << '-';
 
-				const int length = std::sprintf( buffer, "%li", value );
-				NST_VERIFY( length > 0 );
-
-				if (length > 0)
-					Append( buffer, length );
-			}
-
-			return *this;
+			return *this << (value < 0 ? 0UL - static_cast<ulong>(value) : static_cast<ulong>(value));
 		}
 
 		Log& Log::operator << (ulong value)
@@ -87,12 +78,15 @@ namespace Nes
 			if (enabled && object)
 			{
 				char buffer[24];
+				char* string = buffer + sizeof(buffer);
 
-				const int length = std::sprintf( buffer, "%lu", value );
-				NST_VERIFY( length > 0 );
+				do
+				{
+					*--string = "0123456789"[value % 10];
+				}
+				while (value /= 10);
 
-				if (length > 0)
-					Append( buffer, length );
+				Append( string, buffer + sizeof(buffer) - string );
 			}
 
 			return *this;
@@ -119,15 +113,16 @@ namespace Nes
 			if (enabled && object)
 			{
 				char buffer[16];
+				char* string = buffer + sizeof(buffer);
+				dword value = hex.value;
 
-				buffer[0] = '0';
-				buffer[1] = 'x';
+				for (uint i=0; i < hex.digits || value; ++i, value >>= 4)
+					*--string = "0123456789ABCDEF"[value & 0xF];
 
-				const int length = std::sprintf( buffer + 2, hex.format, hex.value );
-				NST_VERIFY( length > 0 );
+				*--string = 'x';
+				*--string = '0';
 
-				if (length > 0)
-					Append( buffer, 2 + length );
+				Append( string, buffer + sizeof(buffer) - string );
 			}
 
 			return *this;

@@ -239,6 +239,17 @@ namespace Nes
 				if (result == RESULT_WARN_BAD_FILE_HEADER)
 					log << title << "warning, unknown or invalid header data!" NST_LINEBREAK;
 
+				/* Some NES 2.0 headers set the battery flag while declaring only volatile
+				   PRG-RAM. Honour the flag so that the RAM is saved.
+				*/
+				if (setup.version && (header[6] & 0x2U) && setup.prgRam && !setup.prgNvRam && !setup.chrNvRam)
+				{
+					setup.prgNvRam = setup.prgRam;
+					setup.prgRam = 0;
+
+					log << title << "warning, battery flag set without non-volatile RAM, PRG-RAM will be saved!" NST_LINEBREAK;
+				}
+
 				log << title
 					<< (setup.prgRom / SIZE_1K)
 					<< "k PRG-ROM set" NST_LINEBREAK;

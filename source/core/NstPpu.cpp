@@ -22,6 +22,7 @@
 //
 ////////////////////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cstring>
 #include "NstCpu.hpp"
 #include "NstPpu.hpp"
@@ -101,6 +102,8 @@ namespace Nes
 		model  (PPU_RP2C02),
 		rgbMap (NULL),
 		yuvMap (NULL),
+		sidePixels (NULL),
+		sideWidth (0),
 		output (screen.pixels)
 		{
 			cycles.one = PPU_RP2C02_CC;
@@ -615,6 +618,9 @@ namespace Nes
 			oam.limit = oam.buffer + (oam.spriteLimit ? Oam::STD_LINE_SPRITES*4 : Oam::MAX_LINE_SPRITES*4);
 			output.target = output.pixels;
 
+			if (sidePixels)
+				std::fill_n( sidePixels, 2 * sideWidth * Video::Screen::HEIGHT, output.palette[0] );
+
 			Cycle frame;
 
 			switch (model)
@@ -694,6 +700,12 @@ namespace Nes
 				cycles.count = Cpu::CYCLE_MAX;
 				Run();
 			}
+		}
+
+		void Ppu::SetSidePixels(Video::Screen::Pixel* pixels,uint width)
+		{
+			sidePixels = pixels;
+			sideWidth = width;
 		}
 
 		void Ppu::Update(Cycle dataSetup,const uint readAddress)
@@ -2089,6 +2101,80 @@ namespace Nes
 			*target = output.palette[pixel];
 		}
 
+		void Ppu::RenderSide(const bool right,const uint address)
+		{
+			NST_ASSERT( uint(scanline) < Video::Screen::HEIGHT );
+
+			Video::Screen::Pixel* const strip = sidePixels + (scanline * 2 + right) * sideWidth;
+			const uint mask = regs.ctrl[1];
+
+			if (!(mask & Regs::CTRL1_BG_SP_ENABLED))
+			{
+				const uint index = (address & 0x3F00) == 0x3F00 ? address & 0x1F : 0;
+				std::fill_n( strip, sideWidth, output.palette[index] );
+				return;
+			}
+
+			if (mask & Regs::CTRL1_BG_ENABLED)
+			{
+				/* The normal fetch is two tiles ahead at the left edge and
+				 * one tile ahead of the extension at the right edge. Read
+				 * mapped memory directly so the added pixels do not clock
+				 * mapper IRQs, switch banks, or drive the PPU bus.
+				*/
+				const uint coarse = (address & Scroll::X_TILE) | ((address & Scroll::NAME_LOW) >> 5);
+				const uint row = address & (Scroll::Y_TILE | Scroll::NAME_HIGH);
+				const uint patternBase = (address >> 12) | (regs.ctrl[0] << 8 & 0x1000);
+				uint x = (coarse << 3) + scroll.xFine - (right ? 8 : 16 + sideWidth);
+				uint i = 0;
+
+				while (i < sideWidth)
+				{
+					const uint tile = row | ((x >> 3) & Scroll::X_TILE) | ((x << 2) & Scroll::NAME_LOW);
+					const uint attribute = nmt.Peek( (tile & Scroll::NAME) | 0x3C0 |
+					                                 (tile >> 4 & 0x38) | (tile >> 2 & 7) );
+					const uint palette = ((attribute >> ((tile & 2) | (tile >> 4 & 4))) & 3) << 2;
+					const uint pattern = patternBase | (nmt.Peek( tile ) << 4);
+					const uint lo = chr.Peek( pattern );
+					const uint hi = chr.Peek( pattern | 8 );
+					do
+					{
+						const uint bit = (x & 7) ^ 7;
+						const uint pixel = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1);
+						strip[i++] = pixel ? palette | pixel : 0;
+					}
+					while ((++x & 7) && i < sideWidth);
+				}
+			}
+			else
+			{
+				std::fill_n( strip, sideWidth, Video::Screen::Pixel(0) );
+			}
+
+			if (right && (mask & Regs::CTRL1_SP_ENABLED))
+			{
+				/* The last visible dot has already consumed its sprite pixels.
+				 * Only a sprite crossing the right edge can have pixels left.
+				*/
+				for (uint x=0; x < NST_MIN(sideWidth,7U); ++x)
+				{
+					for (const Oam::Output* sprite=oam.output; sprite != oam.visible; ++sprite)
+					{
+						const uint shift = sprite->shift + x - sprite->counter;
+						if (x < sprite->counter || shift >= 8 || !sprite->pixels[shift])
+							continue;
+
+						if (!(strip[x] & sprite->behind))
+							strip[x] = sprite->palette + sprite->pixels[shift];
+						break;
+					}
+				}
+			}
+
+			for (uint i=0; i < sideWidth; ++i)
+				strip[i] = output.palette[strip[i]];
+		}
+
 		NST_NO_INLINE void Ppu::Run()
 		{
 			NST_VERIFY( cycles.count != cycles.hClock );
@@ -2536,6 +2622,9 @@ namespace Nes
 					case 248:
 					HActive:
 
+						if (cycles.hClock == 0 && sidePixels)
+							RenderSide( false, scroll.address );
+
 						LoadTiles();
 						EvaluateSpritesEven();
 						OpenName();
@@ -2861,18 +2950,24 @@ namespace Nes
 
 					case 255:
 					HActive255:
+					{
 
 						FetchBgPattern1();
 						EvaluateSpritesOdd();
 						ResetOam2Address();
 
+						const uint address = scroll.address;
 						scroll.ClockY();
 						scroll.ClockX();
 
 						RenderPixel255();
 
+						if (sidePixels)
+							RenderSide( true, address );
+
 						if (cycles.count <= 256)
 							break;
+					}
 						// fallthrough
 
 					case 256:
@@ -3915,6 +4010,9 @@ namespace Nes
 						const uint hClock = NST_MIN(cycles.count,256);
 						NST_ASSERT( i < hClock );
 
+						if (i == 0 && sidePixels)
+							RenderSide( false, scroll.address );
+
 						/* The counters keep running with rendering off - it is only
 						 * the shifting that stops - so a brief blank in the middle of
 						 * a line still leaves a sprite drawn at its own X.
@@ -3940,6 +4038,9 @@ namespace Nes
 						while (++i != hClock);
 
 						output.target = target;
+
+						if (hClock == 256 && sidePixels)
+							RenderSide( true, scroll.address );
 
 						if (cycles.count <= 256)
 							break;

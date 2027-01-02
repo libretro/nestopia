@@ -49,6 +49,7 @@ namespace Nes
 			void PowerOff();
 			void BeginFrame();
 			void EndFrame();
+			void SetSidePixels(Video::Screen::Pixel*,uint);
 
 			enum
 			{
@@ -221,6 +222,7 @@ namespace Nes
 			NST_SINGLE_CALL void LoadTiles();
 			NST_FORCE_INLINE void RenderPixel();
 			NST_SINGLE_CALL void RenderPixel255();
+			void RenderSide(bool,uint);
 			NST_NO_INLINE void Run();
 
 			struct Regs
@@ -453,6 +455,8 @@ namespace Nes
 			NameTable nameTable;
 			const TileLut tileLut;
 			Video::Screen screen;
+			Video::Screen::Pixel* sidePixels;
+			uint sideWidth;
 			static const byte yuvMaps[4][0x40];
 
 		public:

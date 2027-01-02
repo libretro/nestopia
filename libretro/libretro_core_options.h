@@ -764,6 +764,40 @@ struct retro_core_option_v2_definition option_defs_us[] = {
 /* Emulation Hacks */
 
    {
+      "nestopia_widescreen",
+      "Widescreen Aspect Ratio",
+      NULL,
+      "Choose the aspect ratio of the frame around the centered game picture. The sides can reveal unfinished tiles or mapper artifacts.",
+      NULL,
+      "hacks",
+      {
+         { "disabled", "Original" },
+         { "16:10",    "16:10" },
+         { "enabled",  "16:9" },
+         { "2:1",      "2:1" },
+         { "21:9",     "21:9" },
+         { "32:9",     "32:9" },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "nestopia_widescreen_darkening",
+      "Widescreen Border Darkening",
+      NULL,
+      "Darken the side borders in Widescreen mode.",
+      NULL,
+      "hacks",
+      {
+         { "off", "Off" },
+         { "25",  "25%" },
+         { "50",  "50%" },
+         { "75",  "75%" },
+         { NULL, NULL },
+      },
+      "50"
+   },
+   {
       "nestopia_nospritelimit",
       "Remove Sprite Limit",
       NULL,

@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <algorithm>
 #include <sstream>
 #include <string>
 
@@ -57,6 +58,15 @@ extern "C" void* linearMemAlign(size_t size, size_t alignment);
 extern "C" void linearFree(void* mem);
 #endif
 static uint32_t* video_buffer = NULL;
+static uint32_t* widescreen_buffer = NULL;
+static unsigned widescreen_buffer_width;
+static const double widest_aspect_ratio = 32.0 / 9.0;
+/* Allow for the widest ratio at full height with the narrowest output pixels:
+ * the NTSC aspect correction (8/7) on the Blargg filter output (3/7). */
+static const unsigned widescreen_max_width =
+   static_cast<unsigned>(ceil(Api::Video::Output::HEIGHT * widest_aspect_ratio / (ASPECT_NTSC * 3.0 / 7.0)));
+static double widescreen_aspect_ratio;
+static unsigned widescreen_border_brightness = 50;
 
 static int16_t audio_buffer[(SAMPLERATE / 50) << 1];
 static int16_t audio_stereo_buffer[(SAMPLERATE / 50) << 1];
@@ -96,7 +106,6 @@ static bool libretro_supports_bitmasks = false;
 static bool show_advanced_av_settings = true;
 
 int16_t video_width = Api::Video::Output::WIDTH;
-size_t pitch;
 
 static Api::Video::Output *video;
 static Api::Sound::Output *audio;
@@ -165,19 +174,15 @@ void draw_crosshair(int x, int y)
 {
    uint32_t w = 0xFFFFFFFF;
    uint32_t b = 0x00000000;
-   int current_width = 256;
-
-   if (blargg_ntsc){
+   if (blargg_ntsc)
       x *= 2.36;
-      current_width = 602;
-   }
 
-   for (int i = MAX(-CROSSHAIR_SIZE, -x); i <= MIN(CROSSHAIR_SIZE, current_width - x); i++) {
-     video_buffer[current_width * y + x + i] = i % 2 == 0 ? w : b;
+   for (int i = MAX(-CROSSHAIR_SIZE, -x); i <= MIN(CROSSHAIR_SIZE, video_width - 1 - x); i++) {
+     video_buffer[video_width * y + x + i] = i % 2 == 0 ? w : b;
    }
 
    for (int i = MAX(-CROSSHAIR_SIZE, -y); i <= MIN(CROSSHAIR_SIZE, 239 - y); i++) {
-     video_buffer[current_width * (y + i) + x] = i % 2 == 0 ? w : b;
+     video_buffer[video_width * (y + i) + x] = i % 2 == 0 ? w : b;
    }
 }
 
@@ -634,9 +639,8 @@ static inline int mask_to_frame(int mask)
    return blargg_ntsc ? (mask * 7 + 1) / 3 : mask;
 }
 
-/* Dimensions of the frame that is actually handed to the frontend, with
- * the overscan mask applied. */
-static inline unsigned get_frame_width(void)
+/* Dimensions of the picture after applying the overscan mask. */
+static inline unsigned get_picture_width(void)
 {
    return video_width - mask_to_frame(overscan_h_left + overscan_h_right);
 }
@@ -646,9 +650,9 @@ static inline unsigned get_frame_height(void)
    return Api::Video::Output::HEIGHT - (overscan_v_top + overscan_v_bottom);
 }
 
-double get_aspect_ratio(void)
+static double get_picture_aspect_ratio(void)
 {
-   unsigned w = get_frame_width();
+   unsigned w = get_picture_width();
    unsigned h = get_frame_height();
    /* Width of the frame measured in PPU pixels.  A filtered frame is
     * 7/3 as wide as the picture it carries, and 602 of them is 258 PPU
@@ -678,6 +682,28 @@ double get_aspect_ratio(void)
    }
 }
 
+static unsigned get_border_width(void)
+{
+   if (!widescreen_aspect_ratio)
+      return 0;
+
+   const double extra_width =
+      get_picture_width() * (widescreen_aspect_ratio / get_picture_aspect_ratio() - 1.0);
+   return extra_width > 0.0 ? static_cast<unsigned>(extra_width / 2.0 + 0.5) : 0;
+}
+
+static unsigned get_side_pixel_width(unsigned border)
+{
+   return blargg_ntsc ? (border * 3 + 6) / 7 : border;
+}
+
+static Core::Video::Screen::Pixel* get_side_pixels(unsigned output_width)
+{
+   /* Two 16-bit side strips share the allocation with the 32-bit output. */
+   return reinterpret_cast<Core::Video::Screen::Pixel*>(
+      widescreen_buffer + output_width * Api::Video::Output::HEIGHT);
+}
+
 void retro_get_system_av_info(struct retro_system_av_info *info)
 {
    const retro_system_timing timing = {
@@ -686,18 +712,16 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
       SAMPLERATE };
    info->timing = timing;
 
-   /* Base dimensions are those of the frame the video callback is given,
-    * so they follow the NTSC filter as well as the overscan mask. */
+   const unsigned border = get_border_width();
    const retro_game_geometry geom = {
-      get_frame_width(),
+      get_picture_width() + 2 * border,
       get_frame_height(),
-      Api::Video::Output::NTSC_WIDTH,
+      widescreen_max_width,
       Api::Video::Output::HEIGHT,
-      get_aspect_ratio(),
+      border ? widescreen_aspect_ratio : get_picture_aspect_ratio(),
    };
    info->geometry = geom;
 }
-
 
 void retro_set_environment(retro_environment_t cb)
 {
@@ -989,6 +1013,18 @@ static bool NST_CALLBACK gamepad_callback(Api::Base::UserData data, Core::Input:
    return true;
 }
 
+/* Absolute input coordinates span the entire frame sent to the frontend. */
+static int map_widescreen_x(int x, int min_x, int max_x, int border)
+{
+   const int width = get_picture_width();
+   const int picture_x = (x + 0x7FFF) * (width + 2 * border) / 0xFFFF - border;
+   if (picture_x < 0)
+      return -1;
+   if (picture_x >= width)
+      return Api::Video::Output::WIDTH;
+   return min_x + picture_x * (max_x - min_x + 1) / width;
+}
+
 static bool NST_CALLBACK arkanoid_callback(Api::Base::UserData data, Core::Input::Controllers::Paddle& paddle)
 {
    int min_x = overscan_h_left;
@@ -1009,10 +1045,13 @@ static bool NST_CALLBACK arkanoid_callback(Api::Base::UserData data, Core::Input
          break;
       }
       case ARKANOID_DEVICE_POINTER:
-         cur_x = aux_pointer_x;
-         cur_x = (cur_x + 0x7FFF) * max_x / (0x7FFF * 2);
+      {
+         const int border = get_border_width();
+         cur_x = border ? map_widescreen_x(aux_pointer_x, min_x, max_x, border)
+                        : (aux_pointer_x + 0x7FFF) * max_x / (0x7FFF * 2);
          button = aux_pointer_pressed;
          break;
+      }
    }
 
    if (cur_x < min_x)
@@ -1041,12 +1080,27 @@ static bool NST_CALLBACK vssystem_callback(Api::Base::UserData data, Core::Input
    return true;
 }
 
+static void map_zapper_position(int x, int y, int border, int min_x, int max_x, int min_y, int max_y)
+{
+   if (border)
+   {
+      cur_x = map_widescreen_x(x, min_x, max_x, border);
+      cur_y = min_y + (y + 0x7FFF) * (max_y - min_y) / (0x7FFF * 2);
+   }
+   else
+   {
+      cur_x = x != 0 ? (x + 0x7FFF) * max_x / (0x7FFF * 2) : crossx;
+      cur_y = y != 0 ? (y + 0x7FFF) * max_y / (0x7FFF * 2) : crossy;
+   }
+}
+
 static bool NST_CALLBACK zapper_callback(Api::Base::UserData data, Core::Input::Controllers::Zapper& zapper)
 {
    int min_x = overscan_h_left;
    int max_x = 255 - overscan_h_right;
    int min_y = overscan_v_top;
    int max_y = 239 - overscan_v_bottom;
+   const int border = get_border_width();
 
    zapper.fire = 0;
 
@@ -1057,16 +1111,10 @@ static bool NST_CALLBACK zapper_callback(Api::Base::UserData data, Core::Input::
    {
       case ZAPPER_DEVICE_LIGHTGUN:
          if (!aux_gun_offscreen)
-         {
-            cur_x = aux_gun_x;
-            cur_y = aux_gun_y;
-
-            cur_x = cur_x != 0 ? (cur_x + 0x7FFF) * max_x / (0x7FFF * 2) : crossx;
-            cur_y = cur_y != 0 ? (cur_y + 0x7FFF) * max_y / (0x7FFF * 2) : crossy;
-         }
+            map_zapper_position(aux_gun_x, aux_gun_y, border, min_x, max_x, min_y, max_y);
          else
          {
-            cur_x = min_x;
+            cur_x = border ? -1 : min_x;
             cur_y = min_y;
          }
 
@@ -1107,11 +1155,7 @@ static bool NST_CALLBACK zapper_callback(Api::Base::UserData data, Core::Input::
          break;
       }
       case ZAPPER_DEVICE_POINTER:
-         cur_x = aux_pointer_x;
-         cur_y = aux_pointer_y;
-
-         cur_x = cur_x != 0 ? (cur_x + 0x7FFF) * max_x / (0x7FFF * 2) : crossx;
-         cur_y = cur_y != 0 ? (cur_y + 0x7FFF) * max_y / (0x7FFF * 2) : crossy;
+         map_zapper_position(aux_pointer_x, aux_pointer_y, border, min_x, max_x, min_y, max_y);
 
          if (aux_pointer_pressed)
          {
@@ -1123,6 +1167,9 @@ static bool NST_CALLBACK zapper_callback(Api::Base::UserData data, Core::Input::
       default:
          break;
    }
+
+   if (show_crosshair == SHOW_CROSSHAIR_ON && border && (cur_x < min_x || cur_x > max_x))
+      show_crosshair = SHOW_CROSSHAIR_OFF;
 
    if (cur_x > max_x) { crossx = max_x; }
    else if (cur_x < min_x) { crossx = min_x; }
@@ -1187,7 +1234,6 @@ static void check_variables(void)
 {
    static bool last_ntsc_val_same;
    struct retro_variable var = {0};
-   struct retro_system_av_info av_info;
    struct retro_core_option_display option_display;
 
    Api::Sound sound(emulator);
@@ -1500,6 +1546,68 @@ static void check_variables(void)
          aspect_ratio_mode = 0;
    }
 
+   var.key = "nestopia_widescreen";
+   widescreen_aspect_ratio = 0.0;
+   if (!is_nsf && machine.Is(Api::Machine::ON) &&
+       environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+   {
+      if (!strcmp(var.value, "16:10"))
+         widescreen_aspect_ratio = 16.0 / 10.0;
+      else if (!strcmp(var.value, "enabled"))
+         widescreen_aspect_ratio = 16.0 / 9.0; // Keep existing widescreen settings.
+      else if (!strcmp(var.value, "2:1"))
+         widescreen_aspect_ratio = 2.0;
+      else if (!strcmp(var.value, "21:9"))
+         widescreen_aspect_ratio = 21.0 / 9.0;
+      else if (!strcmp(var.value, "32:9"))
+         widescreen_aspect_ratio = widest_aspect_ratio;
+   }
+
+   const unsigned border = get_border_width();
+   if (border)
+   {
+      /* Each column of side pixels uses 32 bits for the two 16-bit strips. */
+      const unsigned buffer_width = get_picture_width() + 2 * border + get_side_pixel_width(border);
+      if (buffer_width > widescreen_buffer_width)
+      {
+         const size_t size = buffer_width * Api::Video::Output::HEIGHT * sizeof(uint32_t);
+#ifdef _3DS
+         uint32_t* buffer = static_cast<uint32_t*>(linearMemAlign(size, 0x80));
+#else
+         uint32_t* buffer = static_cast<uint32_t*>(malloc(size));
+#endif
+         if (buffer)
+         {
+#ifdef _3DS
+            if (widescreen_buffer)
+               linearFree(widescreen_buffer);
+#else
+            free(widescreen_buffer);
+#endif
+            widescreen_buffer = buffer;
+            widescreen_buffer_width = buffer_width;
+         }
+         else
+         {
+            widescreen_aspect_ratio = 0.0;
+            if (log_cb)
+               log_cb(RETRO_LOG_WARN, "Could not allocate the widescreen video buffer\n");
+         }
+      }
+   }
+
+   var.key = "nestopia_widescreen_darkening";
+   widescreen_border_brightness = 50;
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+   {
+      if (!strcmp(var.value, "off"))
+         widescreen_border_brightness = 100;
+      else if (!strcmp(var.value, "25"))
+         widescreen_border_brightness = 75;
+      else if (!strcmp(var.value, "75"))
+         widescreen_border_brightness = 25;
+   }
+
    /* Audio */
 
    var.key = "nestopia_audio_filter"; // Audio Output Filter
@@ -1685,8 +1793,6 @@ static void check_variables(void)
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var))
       tpulse = atoi(var.value);
 
-   pitch = video_width * 4;
-
    renderState.filter = filter;
    renderState.width = video_width;
    renderState.height = Api::Video::Output::HEIGHT;
@@ -1695,10 +1801,7 @@ static void check_variables(void)
    renderState.bits.mask.g = 0x0000ff00;
    renderState.bits.mask.b = 0x000000ff;
    if (NES_FAILED(video.SetRenderState( renderState )) && log_cb)
-      log_cb(RETRO_LOG_WARN, "Nestopia core rejected render state\n");;
-
-   retro_get_system_av_info(&av_info);
-   environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av_info);
+      log_cb(RETRO_LOG_WARN, "Nestopia core rejected render state\n");
 
    /* Emulation Hacks */
 
@@ -1729,6 +1832,22 @@ static void check_variables(void)
 
 void retro_run(void)
 {
+   /* Use the same geometry for input, rendering and video submission. */
+   bool updated = false;
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
+   {
+      check_variables();
+
+      /* The system is only read while the image is being parsed */
+      if (machine && (loadedsys != favsystem || loadedforced != (forcesys != 0)))
+         reload_image();
+
+      video->pitch = video_width * sizeof(uint32_t);
+      retro_system_av_info av_info;
+      retro_get_system_av_info(&av_info);
+      environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av_info.geometry);
+   }
+
    /* Reassign the request every frame: length[0] comes back holding
     * what was written, and the core clamps to what it has, so leaving
     * the returned value in place would ratchet the request down and
@@ -1741,7 +1860,12 @@ void retro_run(void)
    if (is_nsf)
       nsf_poll_transport();
 
+   Core::Machine& nes = emulator;
+   const unsigned border = get_border_width();
+   nes.ppu.SetSidePixels(border ? get_side_pixels(get_picture_width() + 2 * border) : NULL,
+      get_side_pixel_width(border));
    emulator.Execute(video, audio, input);
+   nes.ppu.SetSidePixels(NULL, 0);
 
    /* Samples actually written this frame. */
    unsigned frames = audio->length[0];
@@ -1760,29 +1884,38 @@ void retro_run(void)
    if (show_crosshair == SHOW_CROSSHAIR_ON)
       draw_crosshair(crossx, crossy);
 
-   bool updated = false;
-   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
-   {
-      check_variables();
-
-      /* The system is only read while the image is being parsed */
-      if (machine && (loadedsys != favsystem || loadedforced != (forcesys != 0)))
-         reload_image();
-
-      delete video;
-      video = 0;
-      video = new Api::Video::Output(video_buffer, video_width * sizeof(uint32_t));
-   }
-
-   video->pixels = video_buffer;
-
-   size_t vboffset = (video_width * overscan_v_top) +
+   const unsigned width = get_picture_width();
+   const unsigned height = get_frame_height();
+   const uint32_t* src = video_buffer + video_width * overscan_v_top +
       mask_to_frame(overscan_h_left);
+   if (!border)
+      video_cb(src, width, height, video->pitch);
+   else
+   {
+      const Core::Video::Renderer::PaletteEntries& rgb = nes.renderer.GetPalette();
+      uint32_t palette[Core::Video::Screen::PALETTE];
+      for (unsigned i = 0; i < Core::Video::Screen::PALETTE; ++i)
+         palette[i] = ((rgb[i][0] * widescreen_border_brightness / 100) << 16) |
+                      ((rgb[i][1] * widescreen_border_brightness / 100) << 8) |
+                       (rgb[i][2] * widescreen_border_brightness / 100);
 
-   video_cb(video_buffer + vboffset,
-      get_frame_width(),
-      get_frame_height(),
-      pitch);
+      const unsigned side_width = get_side_pixel_width(border);
+      const unsigned output_width = width + 2 * border;
+      const Core::Video::Screen::Pixel* sides = get_side_pixels(output_width) + 2 * overscan_v_top * side_width;
+      uint32_t* dst = widescreen_buffer;
+      for (unsigned y = 0; y < height; y++, dst += output_width, sides += 2 * side_width)
+      {
+         memcpy(dst + border, src + y * video_width, width * sizeof(uint32_t));
+         for (unsigned x = 0; x < border; ++x)
+         {
+            const unsigned offset = blargg_ntsc ? x * 3 / 7 : x;
+            dst[border - 1 - x] = palette[sides[side_width - 1 - offset]];
+            dst[border + width + x] = palette[sides[side_width + offset]];
+         }
+      }
+
+      video_cb(widescreen_buffer, output_width, height, output_width * sizeof(uint32_t));
+   }
 
    for (unsigned i = 0; i < frames; i++)
       audio_stereo_buffer[i << 1] = audio_stereo_buffer[(i << 1) + 1] = audio_buffer[i];
@@ -2080,11 +2213,14 @@ bool retro_load_game(const struct retro_game_info *info)
       { 0 },
    };
 
+   const size_t video_size = Api::Video::Output::NTSC_WIDTH * Api::Video::Output::HEIGHT * sizeof(uint32_t);
 #ifdef _3DS
-   video_buffer = (uint32_t*)linearMemAlign(Api::Video::Output::NTSC_WIDTH * Api::Video::Output::HEIGHT * sizeof(uint32_t), 0x80);
+   video_buffer = static_cast<uint32_t*>(linearMemAlign(video_size, 0x80));
 #else
-   video_buffer = (uint32_t*)malloc(Api::Video::Output::NTSC_WIDTH * Api::Video::Output::HEIGHT * sizeof(uint32_t));
+   video_buffer = static_cast<uint32_t*>(malloc(video_size));
 #endif
+   if (!video_buffer)
+      return false;
 
    machine = new Api::Machine(emulator);
    input = new Api::Input::Controllers;
@@ -2321,11 +2457,18 @@ void retro_unload_game(void)
    nsf_prev_buttons = 0;
 
 #ifdef _3DS
-   linearFree(video_buffer);
+   if (video_buffer)
+      linearFree(video_buffer);
+   if (widescreen_buffer)
+      linearFree(widescreen_buffer);
 #else
    free(video_buffer);
+   free(widescreen_buffer);
 #endif
    video_buffer = NULL;
+   widescreen_buffer = NULL;
+   widescreen_buffer_width = 0;
+   widescreen_aspect_ratio = 0.0;
 }
 
 unsigned retro_get_region(void)
